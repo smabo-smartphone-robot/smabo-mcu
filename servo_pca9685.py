@@ -15,6 +15,17 @@ from machine import I2C, Pin
 from pca9685 import PCA9685
 
 
+def pulse_us(spec, angle):
+    """The pulse width (µs) for ``angle`` (degrees). Two settings, as with a
+    hobby servo library: ``min_us`` / ``max_us`` and ``actuation_range`` (how far
+    the servo turns between them, default 180°) say what the servo is, with 0°
+    its middle; how far the joint may move (``min_angle`` / ``max_angle``) is
+    kept apart, in servo_controller.py."""
+    half = spec.get("actuation_range", 180) / 2.0
+    ratio = (max(-half, min(half, angle)) + half) / (2.0 * half)
+    return spec["min_us"] + ratio * (spec["max_us"] - spec["min_us"])
+
+
 class Servos:
     # "per": "joint": in each joint's entry (servos.joints.<name>)
     SETTINGS = [
@@ -26,6 +37,8 @@ class Servos:
         {"key": "channel", "per": "joint", "type": "int", "min": 0, "max": 15},
         {"key": "min_us", "per": "joint", "type": "int", "min": 300, "max": 3000, "unit": "µs"},
         {"key": "max_us", "per": "joint", "type": "int", "min": 300, "max": 3000, "unit": "µs"},
+        {"key": "actuation_range", "per": "joint", "type": "float", "min": 1, "max": 360, "unit": "°",
+         "help": "How far the servo turns from min_us to max_us (default 180)"},
     ]
 
     def __init__(self, cfg):
@@ -38,9 +51,7 @@ class Servos:
                            freq=cfg.get("pca9685.freq"))
 
     def write(self, spec, angle):
-        span = spec["max_angle"] - spec["min_angle"]
-        ratio = (angle - spec["min_angle"]) / span if span else 0.0
-        us = spec["min_us"] + ratio * (spec["max_us"] - spec["min_us"])
+        us = pulse_us(spec, angle)
         self.pca.set_us(spec["channel"], us)
 
     def off(self, spec):

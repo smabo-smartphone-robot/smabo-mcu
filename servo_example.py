@@ -23,6 +23,8 @@ class Servos:
         {"key": "pin", "per": "joint", "type": "pin"},
         {"key": "min_us", "per": "joint", "type": "int", "min": 300, "max": 3000, "unit": "µs"},
         {"key": "max_us", "per": "joint", "type": "int", "min": 300, "max": 3000, "unit": "µs"},
+        {"key": "actuation_range", "per": "joint", "type": "float", "min": 1, "max": 360, "unit": "°",
+         "help": "How far the servo turns from min_us to max_us (default 180)"},
     ]
 
     def __init__(self, cfg):
@@ -42,7 +44,10 @@ class Servos:
         pin = spec["pin"]
         if pin not in self._pwm:
             self._pwm[pin] = PWM(Pin(pin), freq=50)
-        ratio = (angle - spec["min_angle"]) / (spec["max_angle"] - spec["min_angle"])
+        # 0° is the servo's middle; it turns actuation_range (default 180°)
+        # from min_us to max_us
+        half = spec.get("actuation_range", 180) / 2.0
+        ratio = (max(-half, min(half, angle)) + half) / (2.0 * half)
         us = spec["min_us"] + ratio * (spec["max_us"] - spec["min_us"])
         self._pwm[pin].duty_u16(int(us * 65535 / 20000))
 

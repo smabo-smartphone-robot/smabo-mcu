@@ -58,7 +58,8 @@ def test_a_joint_with_its_own_driver_and_a_sensor_are_parts_of_their_own(tmp_pat
     assert "servos.joints.head_pan.channel" not in keys(part(s, "servos"))
     own = part(s, "servos.joints.head_pan")
     assert (own["driver_key"], own["driver"]) == ("servos.joints.head_pan.driver", "example")
-    assert keys(own) == ["servos.joints.head_pan.pin", "servos.joints.head_pan.min_us", "servos.joints.head_pan.max_us"]
+    assert keys(own) == ["servos.joints.head_pan.pin", "servos.joints.head_pan.min_us", "servos.joints.head_pan.max_us",
+                         "servos.joints.head_pan.actuation_range"]
     front = part(s, "sensors.front")
     assert (front["driver_key"], keys(front)) == ("sensors.front.driver", ["sensors.front.pin"])
 

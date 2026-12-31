@@ -37,6 +37,17 @@ from compat import asyncio, ticks_ms as _ticks_ms, ticks_diff as _ticks_diff, cl
 _SPIN_TIMEOUT_MS = 500      # a velocity joint stops when no command came for this long
 
 
+
+def smooth(tau):
+    """How far along a smooth move is at ``tau`` (0 … 1 of its time): the
+    minimum-jerk curve 10τ³ − 15τ⁴ + 6τ⁵, whose speed is bell-shaped (it starts
+    and ends at rest; its peak, at the middle, is 1.875 × the mean)."""
+    if tau <= 0.0:
+        return 0.0
+    if tau >= 1.0:
+        return 1.0
+    return tau * tau * tau * (10.0 + tau * (-15.0 + 6.0 * tau))
+
 class JointGroup:
     """Drives a named set of servo joints through a servo driver."""
 
@@ -65,6 +76,12 @@ class JointGroup:
         # can vary speed without touching the configured max_speed. Cleared on
         # the next manual move of that joint.
         self._speed_override = {}
+        # Smooth per-move timing (random motion): name -> (start, target,
+        # t0_ms, duration_ms); speeds up and slows down (see ``smooth``).
+        self._ease = {}
+        # name -> ticks_ms its last commanded move (/joint_trajectory) is due:
+        # random motion leaves a commanded joint alone for a while
+        self._commanded = {}
         for name, spec in joints.items():
             init = spec.get("init_angle", 0)
             self._target[name]  = init
@@ -93,8 +110,8 @@ class JointGroup:
             return
         if spec.get("invert", False):
             frac = -frac
-        lo, hi = spec.get("min_angle", -90), spec.get("max_angle", 90)
-        self.servos.write(spec, (lo + hi) / 2.0 + _clamp(frac, -1.0, 1.0) * (hi - lo) / 2.0)
+        # the whole pulse range: the middle stops it, the ends turn it at full speed
+        self.servos.write(spec, _clamp(frac, -1.0, 1.0) * spec.get("actuation_range", 180) / 2.0)
 
     def set_velocity(self, name, rad_s):
         """``/joint_command``: turn a velocity joint at ``rad_s``. Unknown names are ignored."""
@@ -118,6 +135,7 @@ class JointGroup:
         """Freeze every joint where it is and stop the velocity joints (/emergency_stop)."""
         self._held = True
         self._traj_queue, self._traj_idx = [], 0
+        self._ease.clear()
         for name in self._target:
             self._target[name] = self._current[name]
         for name in self.spinners:
@@ -137,7 +155,7 @@ class JointGroup:
         spec = self.joints[name]
         angle = self.servos.read(spec)
         if angle is not None and spec.get("invert", False):
-            angle = spec["min_angle"] + spec["max_angle"] - angle
+            angle = -angle
         return angle
 
     def _apply(self, name, angle_deg):
@@ -158,13 +176,13 @@ class JointGroup:
         """
         spec  = self.joints[name]
         angle = _clamp(angle_deg, spec["min_angle"], spec["max_angle"])
-        # invert: mirror around the midpoint so left/right hand behave symmetrically
-        hw    = spec["min_angle"] + spec["max_angle"] - angle if spec.get("invert", False) else angle
+        # invert: mirror around the servo's middle (0°) so left/right hand behave symmetrically
+        hw    = -angle if spec.get("invert", False) else angle
         self.servos.write(spec, hw)
         self._current[name] = angle  # store logical angle (pre-inversion)
 
     # -- single-point API (manual control / random motion) ----------------
-    def set_angle_deg(self, name, angle, speed=None):
+    def set_angle_deg(self, name, angle, speed=None, duration=None):
         """Set a joint's target angle in degrees.
 
         Unknown joint names are ignored. Disabled joints (``enabled=False``) are
@@ -183,6 +201,9 @@ class JointGroup:
             Target angle in degrees; clamped to the joint's limits.
         speed : float, optional
             Per-move speed override in deg/s (default None = use config).
+        duration : float, optional
+            Seconds for the move, speeding up and slowing down on the way
+            (a bell-shaped speed, see ``smooth``) instead of a constant speed.
 
         Returns
         -------
@@ -195,6 +216,11 @@ class JointGroup:
         self._target[name] = _clamp(
             angle, self.joints[name]["min_angle"], self.joints[name]["max_angle"]
         )
+        self._ease.pop(name, None)
+        if duration is not None and duration > 0:
+            self._ease[name] = (self._current[name], self._target[name], _ticks_ms(), int(duration * 1000))
+            self._speed_override.pop(name, None)
+            return
         if speed is None:
             self._speed_override.pop(name, None)
         else:
@@ -237,10 +263,28 @@ class JointGroup:
                 if name in self.joints:
                     targets[name] = pos * 180.0 / math.pi   # rad → deg
                     self._speed_override.pop(name, None)     # use config speed
+                    self._ease.pop(name, None)
             if targets:
                 queue.append((start_ms + t_ms, targets))
+        for deadline, targets in queue:
+            for name in targets:
+                self._commanded[name] = deadline
         self._traj_queue = queue
         self._traj_idx   = 0
+
+    def commanded_within(self, name, ms):
+        """True when ``name`` was commanded (/joint_trajectory) less than ``ms``
+        ago, or a commanded move of it is still due."""
+        t = self._commanded.get(name)
+        return t is not None and _ticks_diff(_ticks_ms(), t) < ms
+
+    def command_left_ms(self, name, ms):
+        """How long ``name`` stays commanded under :meth:`commanded_within` with ``ms``
+        (0: not commanded)."""
+        t = self._commanded.get(name)
+        if t is None:
+            return 0
+        return max(0, ms - _ticks_diff(_ticks_ms(), t))
 
     # -- trajectory utilities (used by Robot for angle persistence) -------
     def final_angles(self, joint_names, points):
@@ -319,6 +363,35 @@ class JointGroup:
         return out
 
     # -- async run loop ----------------------------------------------------
+    def _follow(self, now, dt):
+        """One step of the follower: move each joint toward its target."""
+        # Speed-limited follower: move _current toward _target. A transient
+        # override (set by random motion) takes precedence over max_speed.
+        for name, spec in self.joints.items():
+            if not spec.get("enabled", True):
+                continue
+            ease = self._ease.get(name)
+            if ease is not None:
+                start, tgt, t0, dur = ease
+                tau = _ticks_diff(now, t0) / dur if dur > 0 else 1.0
+                if tau >= 1.0:
+                    del self._ease[name]
+                    self._apply(name, tgt)
+                else:
+                    self._apply(name, start + (tgt - start) * smooth(tau))
+                continue
+            speed = self._speed_override.get(name, spec.get("max_speed", 0))
+            if speed <= 0:
+                continue
+            cur  = self._current[name]
+            tgt  = self._target[name]
+            step = speed * dt
+            if abs(tgt - cur) <= step:
+                if cur != tgt:
+                    self._apply(name, tgt)
+            else:
+                self._apply(name, cur + step if tgt > cur else cur - step)
+
     async def run(self, dt=0.02):
         """Run the follower loop: advance the trajectory queue and ramp joints.
 
@@ -357,21 +430,6 @@ class JointGroup:
                 else:
                     break   # remaining points are still in the future
 
-            # Speed-limited follower: move _current toward _target. A transient
-            # override (set by random motion) takes precedence over max_speed.
-            for name, spec in self.joints.items():
-                if not spec.get("enabled", True):
-                    continue
-                speed = self._speed_override.get(name, spec.get("max_speed", 0))
-                if speed <= 0:
-                    continue
-                cur  = self._current[name]
-                tgt  = self._target[name]
-                step = speed * dt
-                if abs(tgt - cur) <= step:
-                    if cur != tgt:
-                        self._apply(name, tgt)
-                else:
-                    self._apply(name, cur + step if tgt > cur else cur - step)
+            self._follow(now, dt)
 
             await asyncio.sleep(dt)

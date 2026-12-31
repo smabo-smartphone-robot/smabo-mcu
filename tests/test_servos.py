@@ -35,6 +35,29 @@ def test_angle_becomes_a_pulse_within_the_limits(angle, us):
     assert pulse_us(servos, 2) == pytest.approx(us, abs=3)
 
 
+@pytest.mark.parametrize("angle,us", [(-10, 1389), (0, 1500), (1, 1511), (10, 1611), (30, 1611)])
+def test_a_narrow_range_only_limits_the_joint(angle, us):
+    """±10° moves the servo ±10° (not over the whole pulse range)."""
+    servos = Servos(Cfg())
+    JointGroup(servos, {"j": spec(min_angle=-10, max_angle=10)}).set_angle_deg("j", angle)
+    assert pulse_us(servos, 2) == pytest.approx(us, abs=3)
+
+
+@pytest.mark.parametrize("angle,us", [(-135, 500), (0, 1500), (27, 1700), (135, 2500), (200, 2500)])
+def test_a_servo_that_turns_270_degrees(angle, us):
+    """actuation_range says how far the servo turns over min_us … max_us."""
+    servos = Servos(Cfg())
+    joint = spec(min_angle=-180, max_angle=180, actuation_range=270)
+    JointGroup(servos, {"j": joint}).set_angle_deg("j", angle)
+    assert pulse_us(servos, 2) == pytest.approx(us, abs=3)
+
+
+def test_invert_mirrors_around_the_middle_of_the_servo():
+    servos = Servos(Cfg())
+    JointGroup(servos, {"j": spec(min_angle=0, max_angle=60, invert=True)}).set_angle_deg("j", 30)
+    assert pulse_us(servos, 2) == pytest.approx(1167, abs=3)     # -30°
+
+
 def test_invert_mirrors_the_servo_but_not_the_reported_angle():
     servos = Servos(Cfg())
     group = JointGroup(servos, {"j": spec(invert=True)})
@@ -128,3 +151,48 @@ def test_hold_freezes_the_joints_until_released():
     group.release()
     group.set_angle_deg("arm", 50)
     assert group._target["arm"] == 50
+
+
+def test_a_range_beyond_the_servo_is_put_at_its_ends():
+    """min_angle / max_angle are the user's limit within the servo's turn."""
+    from config_rules import fit_servo_limits
+    now = {"servos": {"joints": {"j": spec(), "w": spec(actuation_range=270)}}}
+    out = fit_servo_limits({"servos": {"joints": {"j": {"min_angle": -120, "max_angle": 30}}}}, now)
+    assert out["servos"]["joints"]["j"] == {"min_angle": -90, "max_angle": 30}
+    out = fit_servo_limits({"servos": {"joints": {"w": {"min_angle": -120}}}}, now)
+    assert out["servos"]["joints"]["w"] == {"min_angle": -120}            # within ±135°
+    out = fit_servo_limits({"servos": {"joints": {"j": {"actuation_range": 60}}}}, now)
+    assert out["servos"]["joints"]["j"] == {"actuation_range": 60, "min_angle": -30, "max_angle": 30}
+    assert fit_servo_limits({"dc": {}}, now) == {"dc": {}}
+
+
+
+def test_a_timed_move_speeds_up_and_slows_down(monkeypatch):
+    import servo_controller
+    monkeypatch.setattr(servo_controller, "_ticks_ms", lambda: 0)
+    group = JointGroup(Servos(Cfg()), {"j": spec(max_speed=0)})
+    group.set_angle_deg("j", 40, duration=1.0)
+    where = []
+    for t in (100, 500, 900, 1000):
+        group._follow(t, 0.02)
+        where.append(group._current["j"])
+    assert where[0] == pytest.approx(40 * 0.00856, abs=0.01)      # slow at first
+    assert where[1] == pytest.approx(20)                           # halfway at half time
+    assert 40 - where[2] == pytest.approx(where[0], abs=0.01)      # slow at the end
+    assert where[3] == 40 and "j" not in group._ease
+
+
+def test_a_commanded_joint_is_told_apart_for_random_motion(monkeypatch):
+    import servo_controller
+    now = [1000]
+    monkeypatch.setattr(servo_controller, "_ticks_ms", lambda: now[0])
+    group = JointGroup(Servos(Cfg()), {"j": spec(), "k": spec()})
+    group.load_trajectory(["j"], [{"positions": [0.1], "time_from_start": {"sec": 1}}])
+    assert group.commanded_within("j", 3000) and not group.commanded_within("k", 3000)
+    now[0] = 1000 + 1000 + 2999
+    assert group.commanded_within("j", 3000)
+    now[0] = 1000 + 1000 + 3000
+    assert not group.commanded_within("j", 3000)
+    assert group.command_left_ms("j", 3000) == 0 and group.command_left_ms("k", 3000) == 0
+    now[0] = 1000 + 1000 + 1000
+    assert group.command_left_ms("j", 3000) == 2000

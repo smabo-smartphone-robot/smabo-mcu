@@ -30,9 +30,10 @@ def _servo(channel, lo, hi, init=0, max_speed=120, enabled=True, invert=False):
     channel : int
         PCA9685 output channel (0-15).
     lo : float
-        Minimum angle in degrees.
+        Minimum angle in degrees: how far the joint may move (0° is the
+        servo's middle; the servo turns actuation_range, 180°, over 500-2500 µs).
     hi : float
-        Maximum angle in degrees.
+        Maximum angle in degrees, likewise.
     init : float, optional
         Angle commanded at boot (default 0).
     max_speed : float, optional
@@ -40,7 +41,7 @@ def _servo(channel, lo, hi, init=0, max_speed=120, enabled=True, invert=False):
     enabled : bool, optional
         Whether the servo holds its position (True) or is free (False).
     invert : bool, optional
-        Mirror the angle around the midpoint before writing PWM (default False).
+        Mirror the angle around the servo's middle (0°) before writing PWM (default False).
         Use to make left/right hand servos behave symmetrically when wired in
         opposite orientations.
 
@@ -48,7 +49,7 @@ def _servo(channel, lo, hi, init=0, max_speed=120, enabled=True, invert=False):
     -------
     dict
         A servo spec with keys ``channel``, ``min_angle``, ``max_angle``,
-        ``min_us``, ``max_us``, ``init_angle``, ``max_speed``, ``enabled``,
+        ``min_us``, ``max_us``, ``actuation_range``, ``init_angle``, ``max_speed``, ``enabled``,
         ``invert``.
     """
     return {
@@ -57,6 +58,7 @@ def _servo(channel, lo, hi, init=0, max_speed=120, enabled=True, invert=False):
         "max_angle": hi,
         "min_us": 500,
         "max_us": 2500,
+        "actuation_range": 180,  # deg the servo turns from min_us to max_us
         "init_angle": init,
         "max_speed": max_speed,  # deg/s, 0 = jump instantly
         "enabled": enabled,
@@ -105,22 +107,37 @@ DEFAULTS = {
     # reachable via manual /joint_trajectory messages.
     # -----------------------------------------------------------------------
     "servos": {
-        "behavior": "manual",   # "manual" | "random"
+        "behavior": "random",   # "manual" | "random"
         # servo_<driver>.py; a joint may name its own with "driver"
         "driver": "pca9685",
         "joints": {
             # ch 0-1: hand (2 servos)
             "left_hand":   _servo(0, -90, 90, 0,   0),
             "right_hand":  _servo(1, -90, 90, 0,   0),
-            # ch 2: neck pan only (tilt removed)
+            # ch 2-3: neck pan (left/right) and tilt (up/down)
             "head_pan":    _servo(2, -90, 90, 0, 120),
-            # ch 3-6: arm joints — add/remove to match the number of axes on your robot
-            "arm_joint_1": _servo(3, -90, 90, 0,  90),
-            "arm_joint_2": _servo(4, -90, 90, 0,  90),
-            "arm_joint_3": _servo(5, -90, 90, 0,  90),
-            "arm_joint_4": _servo(6, -90, 90, 0,  90),
+            # the tilt parts hit each other past ±10°
+            "head_tilt":   _servo(3, -10, 10, 0, 120),
+            # ch 4-7: arm joints — add/remove to match the number of axes on your robot
+            "arm_joint_1": _servo(4, -90, 90, 0,  90),
+            "arm_joint_2": _servo(5, -90, 90, 0,  90),
+            "arm_joint_3": _servo(6, -90, 90, 0,  90),
+            "arm_joint_4": _servo(7, -90, 90, 0,  90),
         },
-        "random_groups": [],
+        # the neck looks around on its own: pan and tilt move together, like a
+        # head. Sideways a move is 3-30° and up or down 2-6° (people turn the
+        # head more sideways than up and down; the tilt turns only ±10°, and a
+        # move under 2° is hard to see). Glances fall within 40 % of the range
+        # around the rest angle and the small drifts are pulled back to it, so
+        # the pan is mostly within ±30° as a person's head. As fast as a head
+        # turns that far (main_sequence: peak 13.2 + 1.27 × degrees, deg/s,
+        # speeding up and slowing down), and holds of 1-5 s (a calm look-around)
+        "random_groups": [
+            {"name": "neck", "joints": ["head_pan", "head_tilt"], "interval": [1.0, 5.0],
+             "step": {"head_pan": [3.0, 30.0], "head_tilt": [2.0, 6.0]},
+             "saccade_spread": 0.4, "drift": 0.04, "center_pull": 0.15,
+             "main_sequence": [13.2, 1.27]},
+        ],
         # Rate at which /joint_states is published (required by MoveIt2).
         # Set to 0 to disable.
         "joint_states_rate": 20.0,

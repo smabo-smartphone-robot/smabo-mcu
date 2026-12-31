@@ -1,5 +1,6 @@
 """Rules about the settings that do not need the running robot: which changes
-need a reboot, and keeping the Wi-Fi password write-only."""
+need a reboot, keeping the Wi-Fi password write-only, and keeping each joint's
+range within what its servo turns."""
 
 
 def reboot_reasons(config_dict, current=None):
@@ -48,6 +49,37 @@ def changes_driver(patch, current):
     return (isinstance(patch, dict) and "driver" in patch
             and patch["driver"] != current.get("driver"))
 
+
+
+def fit_servo_limits(patch, current):
+    """Return ``patch`` with each joint's range (``min_angle`` / ``max_angle``)
+    kept within what its servo turns (±``actuation_range`` / 2, 0° its middle).
+
+    The range is the user's limit and the servo's turn is its spec, as with the
+    position limits of a smart servo: a limit beyond the spec is put at its end.
+    A change of ``actuation_range`` also brings the joint's range in.
+    """
+    servos = patch.get("servos") if isinstance(patch, dict) else None
+    joints = servos.get("joints") if isinstance(servos, dict) else None
+    if not isinstance(joints, dict):
+        return patch
+    now = ((current or {}).get("servos") or {}).get("joints") or {}
+    fitted = {}
+    for name, jp in joints.items():
+        if isinstance(jp, dict) and jp:
+            merged = dict(now.get(name) or {})
+            merged.update(jp)
+            half = (merged.get("actuation_range") or 180) / 2.0
+            jp = dict(jp)
+            for key in ("min_angle", "max_angle"):
+                v = merged.get(key)
+                if isinstance(v, (int, float)) and not isinstance(v, bool) and abs(v) > half:
+                    jp[key] = max(-half, min(half, v))
+        fitted[name] = jp
+    out = dict(patch)
+    out["servos"] = dict(servos)
+    out["servos"]["joints"] = fitted
+    return out
 
 
 WIFI_PASSWORD_MASK = "****"
