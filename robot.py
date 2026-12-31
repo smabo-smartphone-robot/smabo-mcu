@@ -16,7 +16,7 @@ import drivers
 import sensors
 from server_link import ServerLink
 from tasks import TaskSet
-from config_rules import WIFI_PASSWORD_MASK, reboot_reasons, drop_masked_wifi_password
+from config_rules import WIFI_PASSWORD_MASK, drop_masked_wifi_password, fit_servo_limits, reboot_reasons
 
 class Robot:
     """Top-level orchestrator: owns subsystems, tasks, and message dispatch."""
@@ -187,6 +187,7 @@ class Robot:
         patch = drop_masked_wifi_password(patch or {})
         if not patch:
             return
+        patch = fit_servo_limits(patch, self.cfg.data)
         self._on_set_config(patch)
         self.sync_config_to_server()
 
@@ -218,6 +219,7 @@ class Robot:
         self._tasks.kill("servo_follower")
         self._tasks.kill("servo_persist")
         self._tasks.kill("joint_states")
+        self._tasks.kill("servo_states")
         self._tasks.kill_prefix("random_")   # one task per group: random_<name>
         self.servo_group   = None
         self.random_motion = None
@@ -255,6 +257,7 @@ class Robot:
                 self._tasks.spawn("random_%s" % gname,
                             self.random_motion.run_group(gname))
             self._tasks.spawn("joint_states", self._joint_states_task())
+            self._tasks.spawn("servo_states", self._servo_states_task())
         else:
             self._teardown_servos()
 
@@ -574,6 +577,35 @@ class Robot:
                     "effort":   [0.0] * len(state),
                 })
             await asyncio.sleep(1.0 / rate if rate > 0 else 0.05)
+
+    # ------------------------------------------------------------------ #
+    # who moves the random groups' joints (/diagnostics, level OK)
+    # ------------------------------------------------------------------ #
+    async def _servo_states_task(self):
+        """Tell, when it changes, which random-group joints random motion moves
+        and which wait after a command (and for how many seconds more).
+
+        Sent as one OK ``/diagnostics`` status (``<host>: random motion``) whose
+        values are ``{key: joint, value: "random" | "paused <s>"}``, so smabo-web
+        can show who moves each joint. Polls 4 times a second.
+
+        Returns
+        -------
+        None
+            Never returns (cancelled when the servo subsystem restarts).
+        """
+        last = None
+        while True:
+            rm = self.random_motion
+            states = rm.states() if rm is not None else {}
+            if states != last:
+                last = states
+                self.publish("/diagnostics", {
+                    "header": {"stamp": {"sec": 0, "nanosec": 0}, "frame_id": ""},
+                    "status": [{"level": 0, "name": "%s: random motion" % self._device(),
+                                "message": "OK", "hardware_id": self._device(),
+                                "values": [{"key": k, "value": v} for k, v in sorted(states.items())]}]})
+            await asyncio.sleep(0.25)
 
     # ------------------------------------------------------------------ #
     # reboot helper
